@@ -2,6 +2,7 @@
 
 # Never commit data from a NAS or secrets
 config.ini
+notify.ini
 ugvm-backup.log
 ugvm-state/
 .env

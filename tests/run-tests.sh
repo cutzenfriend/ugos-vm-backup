@@ -11,6 +11,18 @@ if [[ ! -f /.dockerenv ]]; then
   exit 2
 fi
 
+# "--part 0/4" runs every fourth section. Sections don't depend on each other, so
+# tests/run-in-docker.sh runs the parts side by side in separate containers.
+if [[ ${1:-} == --part ]]; then
+  awk -v part="${2%/*}" -v parts="${2#*/}" '
+    BEGIN { section = -1 }
+    /^echo "== / { section++ }
+    /^# --- summary/ { section = -1 }
+    section < 0 || section % parts == part
+  ' "$0" >/tmp/part.sh
+  exec bash /tmp/part.sh
+fi
+
 SOURCE_SCRIPT=/src/ugvm-backup.sh
 BASE=/volume1/VMBackup
 SCRIPT=$BASE/ugvm-backup.sh
@@ -1035,6 +1047,246 @@ tui 'tui_main'
 check "cancelling keeps the disk" disk_unchanged
 refute "cancelling keeps the VM running" called '^shutdown'
 
+echo "== notifications"
+
+# A real SMTP server with TLS and a real web server, both local.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+  -keyout /tmp/mail.key -out /tmp/mail.crt 2>/dev/null
+export CURL_CA_BUNDLE=/tmp/mail.crt
+python3 /src/tests/mail-server.py /tmp/mail.crt /tmp/mail.key /tmp/mails &
+mail_server=$!
+mkdir -p /tmp/web && touch /tmp/web/ping
+python3 -u -m http.server 8080 --bind 127.0.0.1 --directory /tmp/web >/tmp/pings 2>&1 &
+web_server=$!
+for _ in $(seq 1 50); do
+  [[ -f /tmp/mails/ready ]] && curl -fs http://127.0.0.1:8080/ >/dev/null && break
+  /bin/sleep 0.1
+done
+
+reset_mail() { rm -f /tmp/mails/mail-* /tmp/mails/auth /tmp/mails/plain-commands; : >/tmp/pings; }
+mails() { find /tmp/mails -name 'mail-*' | wc -l; }
+mail_body() { python3 -c "
+import email,glob,sys
+for f in sorted(glob.glob('/tmp/mails/mail-*')):
+    m=email.message_from_bytes(open(f,'rb').read())
+    print(m['Subject']); print(m['To']); print(m.get_payload(decode=True).decode())"; }
+write_notify() { # port when [ping url]
+  printf 'mail_server=localhost\nmail_port=%s\nmail_user=user@example.com\nmail_password=pa"ss\\w=rd\nmail_from=nas@example.com\nmail_to=a@example.com,b@example.com\nmail_when=%s\nping_url=%s\n' \
+    "$1" "$2" "${3:-}" >"$BASE/notify.ini"
+}
+# Backup folders are named by the second, so two backups need different seconds.
+make_due() { /bin/sleep 1.1; sed -i 's/^first=.*/first=1000/; s/^attempt=.*/attempt=0/; s/^done=.*/done=0/' "$BASE/ugvm-state/nightly.vm-a"; }
+due_job() { write_config "$(job nightly backup vm-a)"; tick; make_due; }
+
+begin "mail-on-failure"
+reset_mail
+new_vm vm-a running
+due_job
+touch "$FAKE/freeze-fails"
+write_notify 2465 error
+sed -i 's/^mail_port=.*/mail_port=465/' "$BASE/notify.ini"
+tick
+check "a failed backup sends one mail over TLS" test "$(mails)" = 1
+check "subject says it failed" grep -q '^VM backup FAILED on ' <(mail_body)
+check "mail names job, VM and reason" grep -q 'Job nightly, Test VM: .*qemu-guest-agent' <(mail_body)
+check "both recipients are addressed" grep -q '^a@example.com, b@example.com$' <(mail_body)
+check "both recipients are delivered to" grep -q '^rcpt a@example.com b@example.com$' /tmp/mails/auth
+check "special characters in the password survive" grep -qxF 'login user@example.com pa"ss\w=rd' /tmp/mails/auth
+make_due
+tick
+check "the same problem is not mailed again the same day" test "$(mails)" = 1
+sed -i -E 's#^(nightly/vm-a)=.*#\1=1000#' "$BASE/ugvm-state/reported"
+make_due
+tick
+check "it is mailed again a day later" test "$(mails)" = 2
+rm "$FAKE/freeze-fails"
+make_due
+tick
+check "a success sends nothing by default" test "$(mails)" = 2
+touch "$FAKE/freeze-fails"
+make_due
+tick
+check "a new failure after a success is mailed at once" test "$(mails)" = 3
+
+begin "mail-starttls"
+reset_mail
+new_vm vm-a running
+due_job
+write_notify 587 always
+tick
+check "success is mailed when wanted, over STARTTLS" test "$(mails)" = 1
+check "subject says it finished" grep -q '^VM backup finished on ' <(mail_body)
+check "mail shows the free space" grep -q 'Free: ' <(mail_body)
+tick
+check "a run with nothing due sends nothing" test "$(mails)" = 1
+
+begin "mail-without-tls"
+reset_mail
+new_vm vm-a running
+due_job
+write_notify 25 always
+tick
+check "no mail without TLS" test "$(mails)" = 0
+refute "no login without TLS" grep -qi '^AUTH' /tmp/mails/plain-commands
+check "the backup itself is not affected" test "$(backups_of vm-a)" = 1
+check "the problem is logged" grep -q 'Could not send the email' "$BASE/ugvm-backup.log"
+
+begin "mail-untrusted-certificate"
+reset_mail
+new_vm vm-a running
+due_job
+write_notify 465 always
+CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt tick
+check "no mail to a server with an untrusted certificate" test "$(mails)" = 0
+
+begin "mail-password-hidden"
+new_vm vm-a running
+due_job
+write_notify 465 always
+cat >/usr/sbin/curl <<'EOF'
+#!/bin/sh
+echo "$*" >>/tmp/curl-args
+exec /usr/bin/curl "$@"
+EOF
+chmod 0755 /usr/sbin/curl
+rm -f /tmp/curl-args /tmp/ugvm.*
+tick
+rm -f /usr/sbin/curl
+check "curl was used" test -s /tmp/curl-args
+refute "password is not in the process list" grep -q 'pa"ss' /tmp/curl-args
+refute "password is not logged" grep -q 'pa"ss' "$BASE/ugvm-backup.log"
+check "no message left in /tmp" test "$(find /tmp -maxdepth 1 -name 'ugvm.*' | wc -l)" = 0
+
+begin "mail-broken-config"
+reset_mail
+printf 'garbage\n' >"$BASE/config.ini"
+write_notify 465 error
+tick
+tick
+check "an unusable config.ini is mailed once" test "$(mails)" = 1
+check "mail says no job runs" grep -q 'No job runs' <(mail_body)
+
+begin "notify-hostile"
+new_vm vm-a running
+write_config "$(job nightly backup vm-a)"
+write_notify 465 error
+sed -i 's/^mail_server=.*/mail_server=$(touch \/tmp\/pwned)/' "$BASE/notify.ini"
+tick
+check "no command from notify.ini executed" test ! -e /tmp/pwned
+check "invalid notify.ini reported" grep -q 'Invalid mail server' "$BASE/ugvm-backup.log"
+rm "$BASE/notify.ini"
+ln -s /etc/shadow "$BASE/notify.ini"
+"$SCRIPT" --check >/tmp/last-output 2>&1
+check "symlinked notify.ini refused" grep -q 'Email alerts: NOT working' /tmp/last-output
+
+begin "ping"
+reset_mail
+new_vm vm-a running
+due_job
+printf 'ping_url=http://127.0.0.1:8080/ping?a=1&b=2\n' >"$BASE/notify.ini"
+tick
+check "a healthy run is pinged" grep -q 'GET /ping?a=1&b=2 ' /tmp/pings
+tick
+check "a run with nothing due is pinged too" test "$(grep -c 'GET /ping' /tmp/pings)" = 2
+touch "$FAKE/freeze-fails"
+make_due
+tick
+tick
+check "no ping while a job is failing" test "$(grep -c 'GET /ping' /tmp/pings)" = 2
+rm "$FAKE/freeze-fails"
+make_due
+tick
+check "pings resume after a success" test "$(grep -c 'GET /ping' /tmp/pings)" = 3
+stamp=$(stat -c %Y.%i "$BASE/ugvm-state")
+tick
+check "an idle run writes no state" test "$(stat -c %Y.%i "$BASE/ugvm-state")" = "$stamp"
+
+begin "ping-fails"
+new_vm vm-a running
+due_job
+printf 'ping_url=http://127.0.0.1:1/x\n' >"$BASE/notify.ini"
+tick
+tick
+check "an unreachable monitor is logged once a day" test "$(grep -c 'Monitoring ping failed' "$BASE/ugvm-backup.log")" = 1
+check "the backup itself is not affected" test "$(backups_of vm-a)" = 1
+
+begin "notify-menu"
+reset_mail
+cat >"$ANSWERS" <<'EOF'
+0 notify
+0 mail
+0 localhost
+0 465
+0 user@example.com
+0 geheim
+0 nas@example.com
+0 a@example.com, b@example.com
+0 error
+0
+0
+1
+0 exit
+EOF
+tui_main
+check "settings saved" grep -q '^mail_to=a@example.com,b@example.com$' "$BASE/notify.ini"
+check "only root can read the password" test "$(stat -c '%U %a' "$BASE/notify.ini")" = "root 600"
+check "test mail arrives" grep -q 'Email alerts work' <(mail_body)
+refute "password never shown in a dialog" grep -q geheim /tmp/whiptail-calls
+printf '0 notify\n0 mail\n0 localhost\n0 465\n0 user@example.com\n0 \n0 nas@example.com\n0 a@example.com\n0 always\n1\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "empty password keeps the saved one" grep -q '^mail_password=geheim$' "$BASE/notify.ini"
+check "other changes are saved" grep -q '^mail_when=always$' "$BASE/notify.ini"
+printf '0 notify\n0 mail\n0 evil.example.com\n0 465\n0 user@example.com\n0 \n0\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "saved password is not reused for another server" grep -q '^mail_server=localhost$' "$BASE/notify.ini"
+printf '0 notify\n0 ping\n0 http://127.0.0.1:8080/ping\n0\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "ping address saved next to the mail settings" grep -q '^ping_url=http://127.0.0.1:8080/ping$' "$BASE/notify.ini"
+check "ping is tested when saved" grep -q 'GET /ping' /tmp/pings
+printf '0 notify\n0 mail-off\n0\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+refute "turning email off deletes the password" grep -q geheim "$BASE/notify.ini"
+check "turning email off keeps the ping" grep -q '^ping_url=http' "$BASE/notify.ini"
+
+kill "$mail_server" "$web_server" 2>/dev/null
+unset CURL_CA_BUNDLE
+
+echo "== cleanup after a restore"
+
+begin "cleanup"
+new_vm vm-a "shut off"
+touch "$FAKE/vm-a/uefi"
+echo nvram >"$FAKE/vm-a/nvram.bin"
+disk=/volume2/@kvm/vm-a/disk.qcow2
+printf '0 exit\n' >"$ANSWERS"
+tui_main
+refute "no menu entry without kept files" grep -q 'cleanup' /tmp/whiptail-calls
+touch "$disk.before-restore-20260101-030000" "$FAKE/vm-a/nvram.bin.before-restore-20260101-030000"
+touch "$disk.before-restore-20260202-030000" "$disk.before-restore-mine" "$disk.bak"
+printf '0 cleanup\n0 0\n1\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "menu shows VM and time" grep -q 'Test VM, restored 2026-01-01 03:00' /tmp/whiptail-calls
+check "declining deletes nothing" test -f "$disk.before-restore-20260101-030000"
+printf '0 cleanup\n0 0\n0\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "disk of that restore deleted" test ! -e "$disk.before-restore-20260101-030000"
+check "its UEFI variables deleted" test ! -e "$FAKE/vm-a/nvram.bin.before-restore-20260101-030000"
+check "other restores kept" test -f "$disk.before-restore-20260202-030000"
+check "other files kept" test -f "$disk.before-restore-mine" -a -f "$disk.bak"
+check "current disk kept" test -f "$disk"
+
+begin "cleanup-only-copy"
+new_vm vm-a "shut off"
+disk=/volume2/@kvm/vm-a/disk.qcow2
+mv "$disk" "$disk.before-restore-20260101-030000"
+tui 'test -z "$(list_kept_files)"'
+check "a kept file is not offered when the current disk is missing" test "$?" = 0
+new_vm vm-b "shut off"
+printf 'sda qcow2 %s\n' "$disk.before-restore-20260101-030000" >"$FAKE/vm-b/disks"
+cp "$disk.before-restore-20260101-030000" "$disk"
+tui 'test -z "$(list_kept_files)"'
+check "a kept file is not offered while a VM uses it" test "$?" = 0
+
 echo "== real whiptail in a real terminal"
 
 rm -f /usr/sbin/whiptail
@@ -1057,6 +1309,14 @@ check "startup offer works in a real terminal" test "$?" = 0
 check "accepting it adds the cron line" grep -q "$SCRIPT --run" /tmp/fake-crontab
 grep -q '^EXIT 0$' /tmp/tty.out || cat /tmp/tty.out
 
+begin "real-terminal-notify"
+schedule_on
+python3 /src/tests/terminal-test.py "$SCRIPT" --notify >/tmp/tty.out 2>&1
+check "email setup works in a real terminal" test "$?" = 0
+check "typed password is saved" grep -qxF 'mail_password=top "secret' "$BASE/notify.ini"
+check "typed password is not shown" grep -q 'PASSWORD-HIDDEN-OK' /tmp/tty.out
+grep -q '^EXIT 0$' /tmp/tty.out || cat /tmp/tty.out
+
 begin "real-terminal-long-text"
 schedule_on
 for number in $(seq 10 45); do
@@ -1068,5 +1328,6 @@ check "scrolling window says how to close it" grep -q 'SCROLL-HINT-OK' /tmp/tty.
 check "Tab and Enter close it" grep -q 'SCROLL-CLOSE-OK' /tmp/tty.out
 grep -q '^EXIT 0$' /tmp/tty.out || cat /tmp/tty.out
 
+# --- summary
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 ((failed == 0))

@@ -16,7 +16,7 @@ if pid == 0:
     os.environ["TERM"] = "xterm-ghostty"
     os.execvp("bash", ["bash", script])
 
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 screen = b""
 
 
@@ -79,6 +79,41 @@ if len(sys.argv) > 2 and sys.argv[2] == "--startup":
 if not wait_for("What do you want to do?"):
     sys.exit(1)
 print("MAIN-MENU-OK")
+
+if len(sys.argv) > 2 and sys.argv[2] == "--notify":
+    send(DOWN * 3 + ENTER)
+    steps = [
+        ("Email alerts: off", ""),
+        ("Mail server", "smtp.example.com"),
+        ("Port:", ""),
+        ("User name", "nas@example.com"),
+        ("Use an app password", 'top "secret'),
+        ("Sender address", ""),
+        ("Recipient address", ""),
+        ("When do you want an email?", ""),
+    ]
+    for text, answer in steps:
+        if not wait_for(text):
+            sys.exit(1)
+        send(answer)
+        if select.select([fd], [], [], 0.2)[0]:
+            screen += os.read(fd, 65536)
+        if "secret" in answer:
+            if b"secret" in screen:
+                print("password visible")
+                sys.exit(1)
+            print("PASSWORD-HIDDEN-OK")
+        send(ENTER)
+    if not wait_for("Send a test email now?"):
+        sys.exit(1)
+    send(TAB + ENTER)  # no
+    if not wait_for("when a backup fails"):
+        sys.exit(1)
+    send(TAB + TAB + ENTER)
+    if not wait_for("What do you want to do?"):
+        sys.exit(1)
+    send(TAB + TAB + ENTER)
+    finish()
 
 if len(sys.argv) > 2 and sys.argv[2] == "--scrolling":
     send(ENTER)  # status, too long for one window

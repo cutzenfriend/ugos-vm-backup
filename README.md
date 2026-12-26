@@ -63,6 +63,7 @@ Everything stays in one folder:
 /volume1/VMBackup/
 ├── ugvm-backup.sh
 ├── config.ini
+├── notify.ini                  if you set up alerts, only root can read it
 ├── ugvm-backup.log
 ├── ugvm-state/
 └── MyVM-1a2b3c4d/
@@ -92,6 +93,14 @@ A backup folder only gets its final name once the copy is complete and checked.
 
 ![Choosing how often a job runs](screenshots/job-interval.png)
 
+## Alerts
+
+Both are optional and set up under **notify** in the main menu.
+
+**Email:** You get a mail when a scheduled backup fails, or after every scheduled run if you prefer. It names the job, the VM and the reason, and shows the free space. The same problem is reported once a day until it is solved. The mail server must support TLS, on port 465 or with STARTTLS on 587. The password is saved in `notify.ini`, so use an app password if your provider offers them.
+
+**Monitoring ping:** Email can't tell you that the schedule itself stopped, for example after a UGOS update. For that, enter an address from a service such as Healthchecks or Uptime Kuma. The script calls it after every scheduled run, usually every 10 minutes, and the service alerts you when the calls stop. No call is made while a backup is running or while the last attempt of an active job failed, so let the service wait longer than your longest backup takes.
+
 ## Restoring
 
 **As a new VM:** Under **backups**, choose a backup and then **Create OVA for importing**. Import `vm.ova` in the Virtual Machine app. Disconnect the network before the first start if the original VM is still running, because the copy has the same hostname and services.
@@ -103,7 +112,7 @@ A backup folder only gets its final name once the copy is complete and checked.
 3. Moves the current disks aside, copies the backup in their place and restores the UEFI variables.
 4. Starts the VM again if it was running.
 
-The previous disks stay next to the new ones with the ending `.before-restore-<time>` until you delete them. If anything fails, the previous disks are put back. The script refuses to restore a VM that has snapshots, because they would no longer work, so delete them in UGOS first or import an OVA as a new VM instead.
+The previous disks stay next to the new ones with the ending `.before-restore-<time>`. Once the VM works, delete them under **cleanup**, which appears in the main menu while there are such files. If anything fails, the previous disks are put back. The script refuses to restore a VM that has snapshots, because they would no longer work, so delete them in UGOS first or import an OVA as a new VM instead.
 
 ## Commands
 
@@ -125,17 +134,18 @@ When the interface starts, it checks GitHub for a newer version and shows it in 
 
 - The script runs as root from cron, so only people you trust as root should be able to write to its folder.
 - `config.ini` is only read as data and is never executed. Invalid values are rejected.
+- `notify.ini` can hold a mail password. Only root can read the file, the password is only sent over TLS, and it never appears in the process list or the log.
 - The disk format always comes from the VM definition, so a VM can't pull host files into a backup through a crafted disk.
 - Updates come from this repository over HTTPS and aren't signed.
 
 ## Removing
 
 1. Under **cron**, turn off the schedule.
-2. Delete `ugvm-backup.sh`, `config.ini`, `ugvm-backup.log` and `ugvm-state` from the folder. Your backups are the folders next to them.
+2. Delete `ugvm-backup.sh`, `config.ini`, `notify.ini`, `ugvm-backup.log` and `ugvm-state` from the folder. Your backups are the folders next to them.
 
 ## Development
 
-The tests run in a disposable Debian 12 container and also drive the real `whiptail` in a pseudo terminal:
+The tests run in disposable Debian 12 containers, several at the same time, and also drive the real `whiptail` in a pseudo terminal:
 
 ```bash
 bash tests/run-in-docker.sh

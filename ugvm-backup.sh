@@ -29,13 +29,14 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LIBVIRT_DEFAULT_URI=qemu:///system
 umask 077
 
-readonly VERSION="2.1.1"
+readonly VERSION="2.2.0"
 readonly CONFIG_FORMAT=2
 readonly UPDATE_URL="${UGVM_UPDATE_URL:-https://raw.githubusercontent.com/cutzenfriend/ugos-vm-backup/main/ugvm-backup.sh}"
 readonly MAX_CONFIG_BYTES=65536
 readonly MAX_JOBS=32
 readonly MAX_NAME_LENGTH=64
 readonly RETRY_AFTER_SECONDS=3600
+readonly REMIND_AFTER_SECONDS=86400
 readonly CLONE_TIMEOUT_SECONDS=60
 SHUTDOWN_TIMEOUT_SECONDS=${UGVM_SHUTDOWN_TIMEOUT:-300}
 [[ $SHUTDOWN_TIMEOUT_SECONDS =~ ^[0-9]{1,5}$ ]] || SHUTDOWN_TIMEOUT_SECONDS=300
@@ -50,6 +51,10 @@ readonly RE_HOURS='^[1-9][0-9]{0,3}$'
 readonly RE_TIME='^([01][0-9]|2[0-3]):[0-5][0-9]$'
 readonly RE_EPOCH='^[0-9]{1,12}$'
 readonly RE_BYTES='^[0-9]{1,20}$'
+readonly RE_HOST='^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$'
+readonly RE_PORT='^[1-9][0-9]{0,4}$'
+readonly RE_MAIL='^[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9][A-Za-z0-9.-]{0,252}$'
+readonly RE_PING='^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?(/[^[:space:]"\\]*)?$'
 readonly RE_VERSION='^[0-9]+\.[0-9]+\.[0-9]+$'
 
 SCRIPT_PATH=$(realpath -- "${BASH_SOURCE[0]}")
@@ -57,6 +62,7 @@ BASE_DIR=$(dirname -- "$SCRIPT_PATH")
 CONFIG_FILE="$BASE_DIR/config.ini"
 LOG_FILE="$BASE_DIR/ugvm-backup.log"
 STATE_DIR="$BASE_DIR/ugvm-state"
+NOTIFY_FILE="$BASE_DIR/notify.ini"
 
 declare -A JOB=()
 JOB_INDEXES=()
@@ -90,6 +96,12 @@ RESTORE_MOVED=()
 RESTORE_OLD=()
 RESTORE_KEPT=()
 AVAILABLE_UPDATE=""
+declare -A NOTIFY=()
+NOTIFY_ERROR=""
+declare -A REPORTED=()
+REPORTED_BEFORE=""
+REPORT_FAILED=()
+REPORT_OK=()
 
 # --- Logging and small helpers ------------------------------------------------
 
@@ -1088,6 +1100,293 @@ storage_text() {
   fi
 }
 
+# --- Notifications ------------------------------------------------------------
+
+# notify.ini holds a mail password, so it is separate from config.ini and only
+# root can read it. Like config.ini it is only ever read as data.
+clear_notify() {
+  local key
+  NOTIFY=()
+  for key in mail_server mail_port mail_user mail_password mail_from mail_to mail_when ping_url; do
+    NOTIFY["$key"]=""
+  done
+}
+
+load_notify() {
+  local line key value
+  clear_notify
+  NOTIFY_ERROR=""
+  [[ -e $NOTIFY_FILE || -L $NOTIFY_FILE ]] || return 0
+  if [[ -L $NOTIFY_FILE || ! -f $NOTIFY_FILE ]] || (($(stat -c %s -- "$NOTIFY_FILE") > MAX_CONFIG_BYTES)); then
+    NOTIFY_ERROR="notify.ini is not a regular file"
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      mail_server | mail_port | mail_user | mail_password | mail_from | mail_to | mail_when | ping_url)
+        NOTIFY["$key"]=$value
+        ;;
+    esac
+  done <"$NOTIFY_FILE"
+  validate_notify && return 0
+  NOTIFY_ERROR="notify.ini: $LAST_ERROR"
+  clear_notify
+  return 1
+}
+
+mail_on() { [[ -n ${NOTIFY[mail_server]:-} ]]; }
+
+validate_notify() {
+  local address addresses=()
+  if [[ -n ${NOTIFY[ping_url]:-} ]]; then
+    ((${#NOTIFY[ping_url]} <= 500)) && [[ ${NOTIFY[ping_url]} =~ $RE_PING ]] || { fail "Invalid monitoring address"; return 1; }
+  fi
+  mail_on || return 0
+  [[ ${NOTIFY[mail_server]} =~ $RE_HOST ]] || { fail "Invalid mail server"; return 1; }
+  [[ ${NOTIFY[mail_port]:-} =~ $RE_PORT ]] && ((NOTIFY[mail_port] <= 65535)) || { fail "Invalid mail port"; return 1; }
+  # curl separates name and password with a colon.
+  if ((${#NOTIFY[mail_user]} > 200)) || [[ ${NOTIFY[mail_user]:-} =~ [[:cntrl:]:] ]]; then
+    fail "Invalid mail user name"
+    return 1
+  fi
+  if ((${#NOTIFY[mail_password]} > 500)) || [[ ${NOTIFY[mail_password]:-} =~ [[:cntrl:]] ]]; then
+    fail "Invalid mail password"
+    return 1
+  fi
+  [[ ${NOTIFY[mail_from]:-} =~ $RE_MAIL ]] || { fail "Invalid sender address"; return 1; }
+  IFS=, read -r -a addresses <<<"${NOTIFY[mail_to]:-}"
+  ((${#addresses[@]} > 0)) || { fail "No recipient address"; return 1; }
+  for address in "${addresses[@]}"; do
+    [[ $address =~ $RE_MAIL ]] || { fail "Invalid recipient address"; return 1; }
+  done
+  case "${NOTIFY[mail_when]:-}" in
+    error | always) ;;
+    *) fail "Invalid value for mail_when"; return 1 ;;
+  esac
+}
+
+# mktemp creates the file with mode 0600, and it deliberately stays with root.
+save_notify() {
+  local tmp key
+  tmp=$(mktemp "$BASE_DIR/.notify.XXXXXXXX") || { fail "Could not write notify.ini"; return 1; }
+  {
+    printf '# Managed by ugvm-backup. Contains a password, only root can read it.\n'
+    for key in mail_server mail_port mail_user mail_password mail_from mail_to mail_when ping_url; do
+      printf '%s=%s\n' "$key" "${NOTIFY[$key]:-}"
+    done
+  } >"$tmp"
+  mv -T -f -- "$tmp" "$NOTIFY_FILE" || { rm -f -- "$tmp"; fail "Could not write notify.ini"; return 1; }
+}
+
+curl_quote() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '"%s"' "$value"
+}
+
+nas_name() { uname -n | tr -cd 'A-Za-z0-9.-'; }
+
+# Password and addresses go to curl through stdin, so they never show up in the
+# process list. TLS is required: a server without it gets no password.
+send_mail() {
+  local subject=$1 body=$2 message err code address addresses=() scheme=smtp
+  message=$(new_private_file) && err=$(new_private_file) || { fail "Could not create a temporary file"; return 1; }
+  TMP_FILES+=("$message" "$err")
+  {
+    printf 'From: VM Backup <%s>\nTo: %s\nSubject: %s\n' "${NOTIFY[mail_from]}" "${NOTIFY[mail_to]//,/, }" "$subject"
+    printf 'Date: %s\nMessage-ID: <%s.%s@%s>\n' "$(date -R)" "$(date +%s)" "$RANDOM$RANDOM" "${NOTIFY[mail_from]#*@}"
+    printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\n'
+    printf '%s\n' "$body" | base64 -w 76
+  } | sed 's/$/\r/' >"$message"
+
+  [[ ${NOTIFY[mail_port]} == 465 ]] && scheme=smtps
+  IFS=, read -r -a addresses <<<"${NOTIFY[mail_to]}"
+  {
+    printf 'url = "%s://%s:%s"\nssl-reqd\n' "$scheme" "${NOTIFY[mail_server]}" "${NOTIFY[mail_port]}"
+    printf 'mail-from = "%s"\n' "${NOTIFY[mail_from]}"
+    for address in "${addresses[@]}"; do
+      printf 'mail-rcpt = "%s"\n' "$address"
+    done
+    [[ -n ${NOTIFY[mail_user]:-} ]] && printf 'user = %s\n' "$(curl_quote "${NOTIFY[mail_user]}:${NOTIFY[mail_password]:-}")"
+    printf 'upload-file = %s\n' "$(curl_quote "$message")"
+  } | curl -q -sS --proto '=smtp,smtps' --connect-timeout 10 --max-time 30 -K - >/dev/null 2>"$err"
+  code=$?
+  rm -f -- "$message"
+  ((code == 0)) || { fail "Could not send the email: $(last_line "$err")"; return 1; }
+}
+
+send_ping() {
+  local err
+  err=$(new_private_file) || { fail "Could not create a temporary file"; return 1; }
+  TMP_FILES+=("$err")
+  printf 'url = %s\n' "$(curl_quote "${NOTIFY[ping_url]}")" |
+    curl -q -fsS --proto '=http,https' --connect-timeout 10 --max-time 20 -K - >/dev/null 2>"$err" ||
+    { fail "Monitoring ping failed: $(last_line "$err")"; return 1; }
+}
+
+# REPORTED remembers when a problem was last reported. A failing job is retried
+# every hour, and one message a day about it is enough.
+load_reported() {
+  local key time
+  REPORTED=()
+  REPORTED_BEFORE=""
+  [[ -f $STATE_DIR/reported && ! -L $STATE_DIR/reported ]] || return 0
+  while IFS='=' read -r key time; do
+    [[ $key =~ ^[A-Za-z0-9._/-]{1,200}$ && $time =~ $RE_EPOCH ]] && REPORTED["$key"]=$time
+  done < <(head -c "$MAX_CONFIG_BYTES" -- "$STATE_DIR/reported")
+  for key in "${!REPORTED[@]}"; do
+    REPORTED_BEFORE+="$key=${REPORTED[$key]}"$'\n'
+  done
+}
+
+# Written only when something changed, so idle runs don't wake sleeping disks.
+save_reported() {
+  local tmp key text=""
+  for key in "${!REPORTED[@]}"; do
+    text+="$key=${REPORTED[$key]}"$'\n'
+  done
+  [[ $text == "$REPORTED_BEFORE" ]] && return 0
+  mkdir -p -- "$STATE_DIR" && own_like_base "$STATE_DIR"
+  tmp=$(mktemp "$STATE_DIR/reported.XXXXXX") || return 1
+  printf '%s' "$text" >"$tmp"
+  chmod 0640 -- "$tmp"
+  own_like_base "$tmp"
+  mv -f -- "$tmp" "$STATE_DIR/reported"
+}
+
+reported_today() {
+  local time=${REPORTED["$1"]:-0} now
+  now=$(date +%s)
+  ((time <= now && now - time < REMIND_AFTER_SECONDS))
+}
+
+log_daily() {
+  reported_today "$1" && return 0
+  log_event error "$2"
+  REPORTED["$1"]=$(date +%s)
+}
+
+report_failure() { REPORT_FAILED+=("$1|$2"); }
+
+send_report() {
+  local entry key keys=() failed="" succeeded="" subject body
+  mail_on || return 0
+  for entry in "${REPORT_FAILED[@]+"${REPORT_FAILED[@]}"}"; do
+    key=${entry%%|*}
+    reported_today "$key" && continue
+    keys+=("$key")
+    failed+="- ${entry#*|}"$'\n'
+  done
+  for entry in "${REPORT_OK[@]+"${REPORT_OK[@]}"}"; do
+    succeeded+="- $entry"$'\n'
+  done
+  if ((${#keys[@]} == 0)); then
+    [[ ${NOTIFY[mail_when]} == always && -n $succeeded ]] || return 0
+  fi
+
+  if ((${#keys[@]} > 0)); then
+    subject="VM backup FAILED on $(nas_name)"
+    body="Failed:"$'\n'"$failed"$'\n'
+  else
+    subject="VM backup finished on $(nas_name)"
+    body=""
+  fi
+  [[ -n $succeeded ]] && body+="Finished:"$'\n'"$succeeded"$'\n'
+  body+="$(storage_text)"$'\n\n'"Log: $LOG_FILE"
+  ((${#keys[@]} > 0)) && body+=$'\n'"The same problem is reported once a day until it is solved."
+  if send_mail "$subject" "$body"; then
+    for key in "${keys[@]+"${keys[@]}"}"; do
+      REPORTED["$key"]=$(date +%s)
+    done
+    unset 'REPORTED[mail]'
+  else
+    log_daily mail "$LAST_ERROR"
+  fi
+}
+
+# A monitoring service that sees pings shows green, so nothing is sent while the
+# last attempt of any active job failed.
+all_jobs_healthy() {
+  local index vm vms=()
+  [[ -z $CONFIG_ERROR ]] && ((${#JOB_ERRORS[@]} == 0)) || return 1
+  for index in "${JOB_INDEXES[@]+"${JOB_INDEXES[@]}"}"; do
+    [[ ${JOB["$index.enabled"]} == 1 ]] || continue
+    mapfile -t vms < <(job_vm_list "$index")
+    for vm in "${vms[@]+"${vms[@]}"}"; do
+      [[ $vm =~ $RE_VM_ID ]] || continue
+      state_load "${JOB["$index.id"]}" "$vm" || continue
+      [[ $S_RESULT == error ]] && return 1
+    done
+  done
+  return 0
+}
+
+finish_scheduled() {
+  send_report
+  if [[ -n ${NOTIFY[ping_url]:-} ]] && all_jobs_healthy; then
+    if send_ping; then
+      unset 'REPORTED[ping]'
+    else
+      log_daily ping "$LAST_ERROR"
+    fi
+  fi
+  save_reported
+}
+
+notify_summary() {
+  if [[ -n $NOTIFY_ERROR ]]; then
+    printf 'Email alerts: NOT working, %s\n' "$NOTIFY_ERROR"
+    return 0
+  fi
+  if ! mail_on; then
+    printf 'Email alerts: off\n'
+  elif [[ ${NOTIFY[mail_when]} == always ]]; then
+    printf 'Email alerts: after every run\n'
+  else
+    printf 'Email alerts: when a backup fails\n'
+  fi
+  if [[ -n ${NOTIFY[ping_url]:-} ]]; then
+    printf 'Monitoring ping: on\n'
+  else
+    printf 'Monitoring ping: off\n'
+  fi
+}
+
+# --- Files kept after a restore -----------------------------------------------
+
+# Prints "<VM>|<path>" for files a restore moved aside. Only files next to an
+# existing original count, and none that a VM uses right now: otherwise the kept
+# file could be the only copy left.
+list_kept_files() {
+  local vm path file used="" type device target source xml paths=()
+  load_vm_list
+  for vm in "${VM_IDS[@]+"${VM_IDS[@]}"}"; do
+    used+=$(virsh domblklist --domain "$vm" --details 2>/dev/null)$'\n'
+  done
+  for vm in "${VM_IDS[@]+"${VM_IDS[@]}"}"; do
+    paths=()
+    while read -r type device target source; do
+      [[ $type == file && $device == disk && -n $target && $source == /* ]] && paths+=("$source")
+    done < <(virsh domblklist --domain "$vm" --details 2>/dev/null | tail -n +3)
+    xml=$(virsh dumpxml --inactive --domain "$vm" 2>/dev/null)
+    path=$(sed -n 's/.*<nvram[^>]*>\([^<]*\)<\/nvram>.*/\1/p' <<<"$xml" | head -n 1)
+    [[ $path == /* ]] && paths+=("$path")
+    for path in "${paths[@]+"${paths[@]}"}"; do
+      [[ -f $path ]] || continue
+      for file in "$path".before-restore-*; do
+        [[ -f $file && ! -L $file && ! $file =~ [[:cntrl:]\|] ]] || continue
+        [[ ${file#"$path"} =~ ^\.before-restore-[0-9]{8}-[0-9]{6}$ ]] || continue
+        [[ $used == *"$file"* ]] && continue
+        printf '%s|%s\n' "$vm" "$file"
+      done
+    done
+  done
+}
+
 # --- Restore ------------------------------------------------------------------
 
 # Checks everything that can be checked while the VM keeps running, so a problem
@@ -1413,6 +1712,16 @@ tui_page() {
   fi
 }
 
+# whiptail shows an input window without its text when the text is wider than the
+# terminal, so the text is wrapped and the window sized here.
+tui_input() {
+  local kind=$1 text lines
+  text=$(printf '%b' "$2" | fold -s -w 60)
+  lines=$(wc -l <<<"$text")
+  shift 2
+  wt "$kind" "$text" "$((lines + 7))" 68 "$@"
+}
+
 interval_name() {
   case "$1" in
     1) printf 'Every hour' ;;
@@ -1453,6 +1762,8 @@ tui_status() {
   else
     text+="Schedule: NOT ACTIVE. Turn it on under cron."$'\n'
   fi
+  load_notify
+  text+="$(notify_summary)"$'\n'
   [[ -n $CONFIG_ERROR ]] && text+="Config error: $CONFIG_ERROR"$'\n'
   local entry
   for entry in "${JOB_ERRORS[@]+"${JOB_ERRORS[@]}"}"; do
@@ -1511,7 +1822,7 @@ tui_edit_job() {
     JOB["$d.compress"]=0
   fi
 
-  value=$(wt --inputbox "Job name" 0 60 "${JOB["$d.name"]}") || return 1
+  value=$(tui_input --inputbox "Job name" "${JOB["$d.name"]}") || return 1
   JOB["$d.name"]=$value
 
   value=$(wt --default-item "${JOB["$d.type"]}" --menu "What should this job create?" 0 0 0 \
@@ -1529,13 +1840,13 @@ tui_edit_job() {
   JOB["$d.interval_hours"]=$value
 
   if ((value >= 24)); then
-    value=$(wt --inputbox "Start time (HH:MM)" 0 40 "${JOB["$d.at"]}") || return 1
+    value=$(tui_input --inputbox "Start time (HH:MM)" "${JOB["$d.at"]}") || return 1
     JOB["$d.at"]=$value
   fi
 
-  value=$(wt --inputbox "Keep at most this many backups (0 = no limit). The newest is never deleted." 0 60 "${JOB["$d.keep_count"]}") || return 1
+  value=$(tui_input --inputbox "Keep at most this many backups (0 = no limit). The newest is never deleted." "${JOB["$d.keep_count"]}") || return 1
   JOB["$d.keep_count"]=$value
-  value=$(wt --inputbox "Keep backups for at most this many days (0 = no limit). The newest is never deleted." 0 60 "${JOB["$d.keep_days"]}") || return 1
+  value=$(tui_input --inputbox "Keep backups for at most this many days (0 = no limit). The newest is never deleted." "${JOB["$d.keep_days"]}") || return 1
   JOB["$d.keep_days"]=$value
 
   if [[ ${JOB["$d.type"]} == backup ]]; then
@@ -1773,7 +2084,7 @@ tui_restore() {
     for file in "${RESTORE_KEPT[@]}"; do
       kept_text+="$file\n"
     done
-    tui_message "Restored.${RESTORE_WARNING:+\n\n$RESTORE_WARNING}\n\nThe previous files are kept here. Delete them once the VM works:\n\n$kept_text"
+    tui_message "Restored.${RESTORE_WARNING:+\n\n$RESTORE_WARNING}\n\nThe previous files are kept here. Delete them under cleanup in the main menu once the VM works:\n\n$kept_text"
   else
     VERBOSE=0
     release_lock
@@ -1816,6 +2127,146 @@ tui_cron() {
       tui_message "Could not change root's crontab. Add the line with: sudo crontab -e"
     fi
   fi
+}
+
+tui_notify() {
+  local choice items ping
+  if ! load_notify; then
+    tui_message "$NOTIFY_ERROR\n\nSet it up again to replace the file."
+  fi
+  while :; do
+    items=(mail "Set up email")
+    mail_on && items+=(test "Send a test email" mail-off "Turn email off")
+    items+=(ping "Set up a monitoring ping")
+    choice=$(wt --menu "$(notify_summary)" 0 0 0 "${items[@]}") || return 0
+    case "$choice" in
+      mail) tui_mail_setup ;;
+      test) tui_mail_test ;;
+      mail-off)
+        wt --defaultno --yesno "Turn email off and delete the saved mail settings and password?" 0 0 >/dev/null || continue
+        ping=${NOTIFY[ping_url]}
+        clear_notify
+        NOTIFY[ping_url]=$ping
+        save_notify || tui_message "$LAST_ERROR"
+        ;;
+      ping) tui_ping_setup ;;
+    esac
+  done
+}
+
+tui_mail_setup() {
+  local server port user password="" from to when question
+  server=$(tui_input --inputbox "Mail server (SMTP), for example smtp.example.com" "${NOTIFY[mail_server]:-}") || return 0
+  port=$(tui_input --inputbox "Port: 465 for TLS, 587 for STARTTLS. Unencrypted servers are not supported." "${NOTIFY[mail_port]:-587}") || return 0
+  user=$(tui_input --inputbox "User name (empty if the server needs no login)" "${NOTIFY[mail_user]:-}") || return 0
+  if [[ -n $user ]]; then
+    question="Password. Use an app password if your provider offers them: it is saved on the NAS in notify.ini, which only root can read."
+    [[ -n ${NOTIFY[mail_password]:-} ]] && question+=" Leave empty to keep the saved one."
+    password=$(tui_input --passwordbox "$question") || return 0
+    if [[ -z $password ]]; then
+      # A saved password only ever goes to the server it was entered for.
+      if [[ $server == "${NOTIFY[mail_server]:-}" && $user == "${NOTIFY[mail_user]:-}" ]]; then
+        password=${NOTIFY[mail_password]:-}
+      else
+        tui_message "Not saved: enter the password again when you change the server or user."
+        return 0
+      fi
+    fi
+  fi
+  from=$(tui_input --inputbox "Sender address" "${NOTIFY[mail_from]:-$user}") || return 0
+  to=$(tui_input --inputbox "Recipient address (separate several with commas)" "${NOTIFY[mail_to]:-$from}") || return 0
+  when=$(wt --default-item "${NOTIFY[mail_when]:-error}" --menu "When do you want an email?" 0 0 0 \
+    error "Only when a backup fails" always "After every scheduled run") || return 0
+
+  NOTIFY=([mail_server]=$server [mail_port]=$port [mail_user]=$user [mail_password]=$password
+    [mail_from]=$from [mail_to]=${to// /} [mail_when]=$when [ping_url]=${NOTIFY[ping_url]:-})
+  if [[ -z $server ]]; then
+    fail "No mail server"
+  else
+    validate_notify && save_notify
+  fi || {
+    tui_message "Not saved: $LAST_ERROR"
+    load_notify
+    return 0
+  }
+  NOTIFY_ERROR=""
+  wt --yesno "Saved. Send a test email now?" 0 0 >/dev/null && tui_mail_test
+  return 0
+}
+
+tui_mail_test() {
+  clear 2>/dev/null
+  printf 'Sending a test email...\n'
+  if send_mail "VM backup test from $(nas_name)" "Email alerts work."$'\n\n'"$(storage_text)"; then
+    tui_message "Test email sent to ${NOTIFY[mail_to]//,/, }. Check the spam folder if it doesn't arrive."
+  else
+    tui_message "$LAST_ERROR"
+  fi
+}
+
+tui_ping_setup() {
+  local url previous=${NOTIFY[ping_url]:-}
+  url=$(tui_input --inputbox "Address to call after every healthy scheduled run, for example from Healthchecks or Uptime Kuma. Empty turns it off.\n\nThe service alerts you when the calls stop: because the schedule no longer runs, the NAS is off, or a backup fails. No call is made while a backup is running, so let it wait longer than your longest backup." "$previous") || return 0
+  NOTIFY[ping_url]=$url
+  if ! { validate_notify && save_notify; }; then
+    NOTIFY[ping_url]=$previous
+    tui_message "Not saved: $LAST_ERROR"
+    return 0
+  fi
+  NOTIFY_ERROR=""
+  [[ -z $url ]] && return 0
+  if send_ping; then
+    tui_message "Saved. The test call worked."
+  else
+    tui_message "Saved, but the test call failed: $LAST_ERROR"
+  fi
+}
+
+# One entry per VM and restore, because its disks and UEFI variables belong together.
+tui_cleanup() {
+  local lines=() line vm path stamp key choice items keys=() i files=() size list
+  while :; do
+    mapfile -t lines < <(list_kept_files)
+    ((${#lines[@]} > 0)) || return 0
+    keys=()
+    items=()
+    for line in "${lines[@]}"; do
+      vm=${line%%|*}
+      stamp=${line: -15}
+      key="$vm|$stamp"
+      [[ " ${keys[*]+"${keys[*]}"} " == *" $key "* ]] || keys+=("$key")
+    done
+    for i in "${!keys[@]}"; do
+      mapfile -t files < <(kept_files_of "${keys[$i]}" "${lines[@]}")
+      size=$(du -cB1 -- "${files[@]}" 2>/dev/null | tail -n 1 | cut -f1)
+      stamp=${keys[$i]#*|}
+      items+=("$i" "$(vm_label "${keys[$i]%%|*}"), restored ${stamp:0:4}-${stamp:4:2}-${stamp:6:2} ${stamp:9:2}:${stamp:11:2}, $(format_size "$size")")
+    done
+    choice=$(wt --menu "Files from before a restore. Delete them once the restored VM works." 0 0 0 "${items[@]}") || return 0
+    mapfile -t files < <(kept_files_of "${keys[$choice]}" "${lines[@]}")
+    list=$(printf '%s\\n' "${files[@]}")
+    wt --defaultno --yesno "Permanently delete these files? You can then no longer go back to the state before this restore.\n\n$list" 0 0 >/dev/null || continue
+    if ! acquire_lock; then
+      tui_message "A backup is running. Try again when it has finished."
+      return 0
+    fi
+    for path in "${files[@]}"; do
+      if rm -f -- "$path"; then
+        log_event info "Deleted ${path##*/}, kept after a restore"
+      else
+        tui_message "Could not delete $path"
+      fi
+    done
+    release_lock
+  done
+}
+
+kept_files_of() {
+  local wanted=$1 line
+  shift
+  for line in "$@"; do
+    [[ "${line%%|*}|${line: -15}" == "$wanted" ]] && printf '%s\n' "${line#*|}"
+  done
 }
 
 # Checked once on start with a short timeout, so a NAS without internet starts as
@@ -1895,7 +2346,7 @@ tui_main() {
   printf 'Checking for updates...\n'
   check_for_update_quietly
 
-  local choice schedule cron_action header update_item="Check for a new version"
+  local choice schedule cron_action header cleanup=() update_item="Check for a new version"
   [[ -n $AVAILABLE_UPDATE ]] && update_item="Install version $AVAILABLE_UPDATE"
   while :; do
     if cron_installed; then
@@ -1907,10 +2358,14 @@ tui_main() {
     fi
     header="$schedule\n$(readiness_line)"
     [[ -n $AVAILABLE_UPDATE ]] && header+="\nUpdate available: $VERSION -> $AVAILABLE_UPDATE (choose update)"
+    cleanup=()
+    [[ -n $(list_kept_files) ]] && cleanup=(cleanup "Delete old disks kept after a restore")
     choice=$(wt --menu "$header\n\nWhat do you want to do?" 0 0 0 \
       status "Overview and problems" \
       jobs "Create and change backup jobs" \
       backups "Show backups, create OVAs" \
+      "${cleanup[@]+"${cleanup[@]}"}" \
+      notify "Email and monitoring alerts" \
       cron "$cron_action" \
       update "$update_item" \
       exit "Leave") || break
@@ -1924,6 +2379,8 @@ tui_main() {
         fi
         ;;
       backups) tui_backups ;;
+      cleanup) tui_cleanup ;;
+      notify) tui_notify ;;
       cron) tui_cron ;;
       update) tui_update ;;
       exit) break ;;
@@ -1980,6 +2437,8 @@ run_check() {
   printf 'whiptail: %s\n' "$(command -v whiptail >/dev/null && echo yes || echo NO)"
   printf 'curl: %s\n' "$(command -v curl >/dev/null && echo yes || echo NO)"
   printf 'schedule: %s\n' "$(cron_installed && echo active || echo 'not active')"
+  load_notify
+  notify_summary
   load_vm_list
   printf 'VMs: %s\n' "${#VM_IDS[@]}"
   for vm in "${VM_IDS[@]+"${VM_IDS[@]}"}"; do
@@ -2010,9 +2469,28 @@ run_check() {
 
 run_scheduled() {
   acquire_lock || return 0
-  load_config || { log_event error "$CONFIG_ERROR"; return 1; }
+  local index vm job vms=() now label
+  REPORT_FAILED=()
+  REPORT_OK=()
+  load_reported
+  if load_notify; then
+    unset 'REPORTED[notify]'
+  else
+    log_daily notify "$NOTIFY_ERROR"
+  fi
+  if ! load_config; then
+    log_daily config-log "$CONFIG_ERROR"
+    report_failure config "No job runs, because config.ini can't be used: $CONFIG_ERROR"
+    finish_scheduled
+    return 1
+  fi
+  unset 'REPORTED[config]' 'REPORTED[config-log]'
+  if ((${#JOB_ERRORS[@]} > 0)); then
+    report_failure jobs "Invalid jobs in config.ini are skipped: $(safe_text "${JOB_ERRORS[*]}")"
+  else
+    unset 'REPORTED[jobs]'
+  fi
   load_vm_list
-  local index vm job vms=() now
   for index in "${JOB_INDEXES[@]+"${JOB_INDEXES[@]}"}"; do
     job=${JOB["$index.id"]}
     [[ ${JOB["$index.enabled"]} == 1 ]] || continue
@@ -2021,10 +2499,17 @@ run_scheduled() {
       [[ $vm =~ $RE_VM_ID ]] || continue
       now=$(date +%s)
       if is_due "$index" "$vm" "$now"; then
-        run_vm "$index" "$vm" "$now"
+        label="$(safe_text "${JOB["$index.name"]:-$job}"), $(vm_label "$vm")"
+        if run_vm "$index" "$vm" "$now"; then
+          REPORT_OK+=("$label")
+          unset "REPORTED[$job/$vm]"
+        else
+          report_failure "$job/$vm" "$label: $S_ERROR"
+        fi
       fi
     done
   done
+  finish_scheduled
   return 0
 }
 

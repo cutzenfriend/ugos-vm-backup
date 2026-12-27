@@ -16,7 +16,7 @@ if pid == 0:
     os.environ["TERM"] = "xterm-ghostty"
     os.execvp("bash", ["bash", script])
 
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(os.environ.get("TERMINAL_COLUMNS", "80")), 0, 0))
 screen = b""
 
 

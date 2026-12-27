@@ -99,7 +99,7 @@ Both are optional and set up under **notify** in the main menu.
 
 **Email:** You get a mail when a scheduled backup fails, or after every scheduled run if you prefer. It names the job, the VM and the reason, and shows the free space. The same problem is reported once a day until it is solved. The mail server must support TLS, on port 465 or with STARTTLS on 587. The password is saved in `notify.ini`, so use an app password if your provider offers them.
 
-**Monitoring ping:** Email can't tell you that the schedule itself stopped, for example after a UGOS update. For that, enter an address from a service such as Healthchecks or Uptime Kuma. The script calls it after every scheduled run, usually every 10 minutes, and the service alerts you when the calls stop. No call is made while a backup is running or while the last attempt of an active job failed, so let the service wait longer than your longest backup takes.
+**Monitoring ping:** Email can't tell you that the schedule itself stopped, for example after a UGOS update. For that, enter an address from a service such as Healthchecks or Uptime Kuma. The script calls it after every scheduled run, usually every 10 minutes, and the service alerts you when the calls stop. No call is made while a backup is running or while the last attempt of an active job failed or was interrupted, so let the service wait longer than your longest backup takes.
 
 ## Restoring
 
@@ -112,7 +112,7 @@ Both are optional and set up under **notify** in the main menu.
 3. Moves the current disks aside, copies the backup in their place and restores the UEFI variables.
 4. Starts the VM again if it was running.
 
-The previous disks stay next to the new ones with the ending `.before-restore-<time>`. Once the VM works, delete them under **cleanup**, which appears in the main menu while there are such files. If anything fails, the previous disks are put back. The script refuses to restore a VM that has snapshots, because they would no longer work, so delete them in UGOS first or import an OVA as a new VM instead.
+The previous disks stay next to the new ones with the ending `.before-restore-<time>`. Once the VM works, delete them under **cleanup**, which appears in the main menu while there are such files. If anything fails, the previous disks are put back. The script refuses to restore a VM that has snapshots, because they would no longer work, so delete them in UGOS first or import an OVA as a new VM instead. If the VM has a TPM, it keeps its current TPM state.
 
 ## Commands
 

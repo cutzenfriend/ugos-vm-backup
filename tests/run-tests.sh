@@ -711,6 +711,34 @@ tui_main
 check "cancelling saves nothing" test ! -e "$BASE/config.ini"
 check "cancelling ends cleanly" test "$?" = 0
 
+begin "tui-edit-paused-job"
+new_vm vm-a running
+write_config "$(job one backup vm-a 5 14 0)"
+printf '0 jobs\n0 0\n0 edit\n0 Renamed\n0 backup\n0 vm-a\n0 24\n0 03:00\n0 5\n0 14\n1\n1\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+check "a paused job preselects no" grep -q -- '--defaultno --yesno Run this job on its schedule' /tmp/whiptail-calls
+check "it stays paused" grep -q '^enabled=0$' "$BASE/config.ini"
+check "the change is saved" grep -q '^name=Renamed$' "$BASE/config.ini"
+write_config "$(job one backup vm-a 5 14 1)"
+printf '0 jobs\n0 0\n0 edit\n0 Escaped\n0 backup\n0 vm-a\n0 24\n0 03:00\n0 5\n0 14\n1\n255\n1\n0 exit\n' >"$ANSWERS"
+: >/tmp/whiptail-calls
+tui_main
+check "an active job preselects yes" grep -q '^[^-]*--title VM Backup .* --yesno Run this job' <(grep -v defaultno /tmp/whiptail-calls)
+check "Esc at the schedule question doesn't pause the job" grep -q '^enabled=1$' "$BASE/config.ini"
+refute "Esc at the schedule question saves nothing" grep -q 'Escaped' "$BASE/config.ini"
+printf '0 jobs\n0 0\n0 edit\n0 Escaped\n0 backup\n0 vm-a\n0 24\n0 03:00\n0 5\n0 14\n255\n0\n1\n0 exit\n' >"$ANSWERS"
+tui_main
+refute "Esc at the compression question saves nothing" grep -q 'Escaped' "$BASE/config.ini"
+
+begin "tui-status-interrupted"
+new_vm vm-a running
+write_config "$(job nightly backup vm-a)"
+now_job nightly
+sed -i 's/^result=.*/result=running/' "$BASE/ugvm-state/nightly.vm-a"
+printf '0 status\n0\n0 exit\n' >"$ANSWERS"
+tui_main
+check "an interrupted run is shown as a problem" grep -q 'The last run was interrupted' /tmp/whiptail-calls
+
 begin "tui-delete-job"
 new_vm vm-a running
 write_config "$(job one backup vm-a)" "$(job two backup vm-a)"
@@ -1030,6 +1058,59 @@ check "previous disk is back" disk_unchanged
 check "nothing left aside" test "$(kept_disks)" = 0
 check "VM runs again after the failure" test "$(cat "$FAKE/vm-a/state")" = running
 
+begin "restore-interrupted"
+restore_setup running
+cat >/usr/sbin/qemu-img <<'EOF'
+#!/bin/sh
+[ "$1" = convert ] && exec /bin/sleep 33
+exec /usr/bin/qemu-img "$@"
+EOF
+chmod 0755 /usr/sbin/qemu-img
+"$SCRIPT" --restore "$dir" --yes >/tmp/last-output 2>&1 &
+pid=$!
+for _ in $(seq 1 50); do pgrep -f '^/bin/sleep 33' >/dev/null && break; /bin/sleep 0.1; done
+check "test reached the copy" pgrep -f '^/bin/sleep 33'
+kill -TERM "$pid"
+wait "$pid" 2>/dev/null
+refute "the copy is stopped too" pgrep -f '^/bin/sleep 33'
+pkill -f '^/bin/sleep 33'
+rm -f /usr/sbin/qemu-img
+check "previous disk is back" disk_unchanged
+check "nothing left aside" test "$(kept_disks)" = 0
+check "VM runs again" test "$(cat "$FAKE/vm-a/state")" = running
+
+begin "restore-space-for-all-disks"
+new_vm vm-a "shut off"
+qemu-img create -q -f qcow2 /volume2/@kvm/vm-a/second.qcow2 16M
+echo "sdb qcow2 /volume2/@kvm/vm-a/second.qcow2" >>"$FAKE/vm-a/disks"
+for disk in disk second; do
+  qemu-io -f qcow2 -c 'write -P 0x41 0 8M' "/volume2/@kvm/vm-a/$disk.qcow2" >/dev/null
+done
+write_config "$(job nightly backup vm-a)"
+now_job nightly
+dir=$(first_backup vm-a)
+cat >/usr/sbin/df <<'EOF'
+#!/bin/sh
+case "$*" in
+  *output=avail*) echo Avail; cat /tmp/fake-free ;;
+  *) exec /bin/df "$@" ;;
+esac
+EOF
+chmod 0755 /usr/sbin/df
+echo 12000000 >/tmp/fake-free
+"$SCRIPT" --restore "$dir" --yes >/tmp/last-output 2>&1
+check "space for one of two disks is not enough" grep -q 'Not enough space next to disk sdb' /tmp/last-output
+echo 40000000 >/tmp/fake-free
+"$SCRIPT" --restore "$dir" --yes >/tmp/last-output 2>&1
+check "space for both disks is enough" test "$?" = 0
+rm -f /usr/sbin/df /tmp/fake-free
+
+begin "restore-tpm"
+restore_setup "shut off"
+touch "$dir/tpm-state.tar.gz"
+"$SCRIPT" --restore "$dir" --yes >/tmp/last-output 2>&1
+check "restore says that the TPM state is kept" grep -q 'TPM state is not restored' /tmp/last-output
+
 begin "restore-from-menu"
 restore_setup running
 schedule_on
@@ -1107,6 +1188,13 @@ touch "$FAKE/freeze-fails"
 make_due
 tick
 check "a new failure after a success is mailed at once" test "$(mails)" = 3
+rm "$FAKE/freeze-fails"
+/bin/sleep 1.1
+now_job nightly
+touch "$FAKE/freeze-fails"
+make_due
+tick
+check "a new failure after a manual success is mailed at once" test "$(mails)" = 4
 
 begin "mail-starttls"
 reset_mail
@@ -1166,6 +1254,24 @@ tick
 check "an unusable config.ini is mailed once" test "$(mails)" = 1
 check "mail says no job runs" grep -q 'No job runs' <(mail_body)
 
+begin "notify-edited-by-hand"
+reset_mail
+new_vm vm-a running
+due_job
+write_notify 465 always
+sed -i 's/^mail_to=.*/mail_to=a@example.com,/; s/$/\r/' "$BASE/notify.ini"
+tick
+check "Windows line endings work" test "$(mails)" = 1
+check "a trailing comma doesn't end up in the mail" grep -qx 'a@example.com' <(mail_body)
+write_notify 465 always
+sed -i 's/^mail_server=/mail_serber=/' "$BASE/notify.ini"
+"$SCRIPT" --check >/tmp/last-output 2>&1
+check "a misspelled setting is reported" grep -q 'NOT working, notify.ini: line 1 is not a known setting' /tmp/last-output
+printf 'geheim\n' >"$BASE/notify.ini"
+"$SCRIPT" --check >/tmp/last-output 2>&1
+check "a line without = is reported" grep -q 'NOT working, notify.ini: line 1 ' /tmp/last-output
+refute "its content is not shown" grep -q geheim /tmp/last-output
+
 begin "notify-hostile"
 new_vm vm-a running
 write_config "$(job nightly backup vm-a)"
@@ -1197,6 +1303,10 @@ rm "$FAKE/freeze-fails"
 make_due
 tick
 check "pings resume after a success" test "$(grep -c 'GET /ping' /tmp/pings)" = 3
+sed -i 's/^result=.*/result=running/' "$BASE/ugvm-state/nightly.vm-a"
+tick
+check "no ping after a run was cut off" test "$(grep -c 'GET /ping' /tmp/pings)" = 3
+sed -i 's/^result=.*/result=ok/' "$BASE/ugvm-state/nightly.vm-a"
 stamp=$(stat -c %Y.%i "$BASE/ugvm-state")
 tick
 check "an idle run writes no state" test "$(stat -c %Y.%i "$BASE/ugvm-state")" = "$stamp"
@@ -1315,6 +1425,12 @@ python3 /src/tests/terminal-test.py "$SCRIPT" --notify >/tmp/tty.out 2>&1
 check "email setup works in a real terminal" test "$?" = 0
 check "typed password is saved" grep -qxF 'mail_password=top "secret' "$BASE/notify.ini"
 check "typed password is not shown" grep -q 'PASSWORD-HIDDEN-OK' /tmp/tty.out
+grep -q '^EXIT 0$' /tmp/tty.out || cat /tmp/tty.out
+
+begin "real-terminal-narrow"
+schedule_on
+TERMINAL_COLUMNS=60 python3 /src/tests/terminal-test.py "$SCRIPT" --notify >/tmp/tty.out 2>&1
+check "input windows show their text at 60 columns" test "$?" = 0
 grep -q '^EXIT 0$' /tmp/tty.out || cat /tmp/tty.out
 
 begin "real-terminal-long-text"

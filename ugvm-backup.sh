@@ -29,7 +29,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LIBVIRT_DEFAULT_URI=qemu:///system
 umask 077
 
-readonly VERSION="2.2.0"
+readonly VERSION="2.2.1"
 readonly CONFIG_FORMAT=2
 readonly UPDATE_URL="${UGVM_UPDATE_URL:-https://raw.githubusercontent.com/cutzenfriend/ugos-vm-backup/main/ugvm-backup.sh}"
 readonly MAX_CONFIG_BYTES=65536
@@ -479,12 +479,14 @@ run_long() {
 }
 
 # Copies run with the lowest CPU and disk priority, so other services on the NAS
-# keep their speed. A backup then takes longer when the NAS is busy.
+# keep their speed. A backup then takes longer when the NAS is busy. The exec lets
+# a signal to CHILD_PID reach the command itself instead of a shell around it, so
+# this must only be called in the background or in a subshell.
 heavy() {
   local prefix=()
   command -v nice >/dev/null 2>&1 && prefix+=(nice -n 19)
   command -v ionice >/dev/null 2>&1 && prefix+=(ionice -c 2 -n 7)
-  "${prefix[@]}" "$@"
+  exec "${prefix[@]}" "$@"
 }
 
 # zstd is faster than zlib at a similar ratio, but needs qemu-img 5.1 or newer.
@@ -870,7 +872,14 @@ run_job_now() {
   mapfile -t vms < <(job_vm_list "$index")
   for vm in "${vms[@]+"${vms[@]}"}"; do
     [[ $vm =~ $RE_VM_ID ]] || continue
-    run_vm "$index" "$vm" "$(date +%s)" || failed=1
+    if run_vm "$index" "$vm" "$(date +%s)"; then
+      # The problem is solved, so a new failure is reported at once.
+      load_reported
+      unset "REPORTED[${JOB["$index.id"]}/$vm]"
+      save_reported
+    else
+      failed=1
+    fi
   done
   return "$failed"
 }
@@ -1113,7 +1122,7 @@ clear_notify() {
 }
 
 load_notify() {
-  local line key value
+  local line key value number=0
   clear_notify
   NOTIFY_ERROR=""
   [[ -e $NOTIFY_FILE || -L $NOTIFY_FILE ]] || return 0
@@ -1122,12 +1131,21 @@ load_notify() {
     return 1
   fi
   while IFS= read -r line || [[ -n $line ]]; do
+    number=$((number + 1))
+    line=${line%$'\r'}
     [[ -z $line || $line == \#* ]] && continue
     key=${line%%=*}
     value=${line#*=}
+    [[ $line == *=* ]] || key=""
     case "$key" in
       mail_server | mail_port | mail_user | mail_password | mail_from | mail_to | mail_when | ping_url)
         NOTIFY["$key"]=$value
+        ;;
+      *)
+        # The line itself is never shown: it could hold the password.
+        NOTIFY_ERROR="notify.ini: line $number is not a known setting"
+        clear_notify
+        return 1
         ;;
     esac
   done <"$NOTIFY_FILE"
@@ -1162,6 +1180,8 @@ validate_notify() {
   for address in "${addresses[@]}"; do
     [[ $address =~ $RE_MAIL ]] || { fail "Invalid recipient address"; return 1; }
   done
+  # Drops a trailing comma, which would make the To header invalid.
+  NOTIFY[mail_to]=$(IFS=,; printf '%s' "${addresses[*]}")
   case "${NOTIFY[mail_when]:-}" in
     error | always) ;;
     *) fail "Invalid value for mail_when"; return 1 ;;
@@ -1309,7 +1329,8 @@ send_report() {
 }
 
 # A monitoring service that sees pings shows green, so nothing is sent while the
-# last attempt of any active job failed.
+# last attempt of any active job failed or was cut off. The caller holds the lock,
+# so "running" can only be left over from a crash or an interrupted run.
 all_jobs_healthy() {
   local index vm vms=()
   [[ -z $CONFIG_ERROR ]] && ((${#JOB_ERRORS[@]} == 0)) || return 1
@@ -1319,7 +1340,7 @@ all_jobs_healthy() {
     for vm in "${vms[@]+"${vms[@]}"}"; do
       [[ $vm =~ $RE_VM_ID ]] || continue
       state_load "${JOB["$index.id"]}" "$vm" || continue
-      [[ $S_RESULT == error ]] && return 1
+      [[ $S_RESULT == error || $S_RESULT == running ]] && return 1
     done
   done
   return 0
@@ -1363,15 +1384,17 @@ notify_summary() {
 # file could be the only copy left.
 list_kept_files() {
   local vm path file used="" type device target source xml paths=()
+  local -A disks=()
   load_vm_list
   for vm in "${VM_IDS[@]+"${VM_IDS[@]}"}"; do
-    used+=$(virsh domblklist --domain "$vm" --details 2>/dev/null)$'\n'
+    disks["$vm"]=$(virsh domblklist --domain "$vm" --details 2>/dev/null)
+    used+=${disks["$vm"]}$'\n'
   done
   for vm in "${VM_IDS[@]+"${VM_IDS[@]}"}"; do
     paths=()
     while read -r type device target source; do
       [[ $type == file && $device == disk && -n $target && $source == /* ]] && paths+=("$source")
-    done < <(virsh domblklist --domain "$vm" --details 2>/dev/null | tail -n +3)
+    done < <(tail -n +3 <<<"${disks["$vm"]}")
     xml=$(virsh dumpxml --inactive --domain "$vm" 2>/dev/null)
     path=$(sed -n 's/.*<nvram[^>]*>\([^<]*\)<\/nvram>.*/\1/p' <<<"$xml" | head -n 1)
     [[ $path == /* ]] && paths+=("$path")
@@ -1392,7 +1415,8 @@ list_kept_files() {
 # Checks everything that can be checked while the VM keeps running, so a problem
 # never leaves a VM shut down for nothing.
 restore_prepare() {
-  local dir=$1 vm file target index found count compressed size available
+  local dir=$1 vm file target index found count compressed size available volume
+  local -A needed=()
   RESTORE_DIR=""
   RESTORE_VM=""
   [[ -d $dir && ! -L $dir && -f $dir/manifest.txt ]] || { fail "This is not a complete backup"; return 1; }
@@ -1438,9 +1462,13 @@ restore_prepare() {
       size=$(du -sB1 -- "$file" | cut -f1)
     fi
     [[ $size =~ $RE_BYTES ]] || size=0
+    # Disks on the same volume share its free space.
+    volume=$(df --output=target -- "${DISK_PATHS[$index]%/*}" 2>/dev/null | tail -n 1)
+    volume=${volume:-unknown}
+    needed["$volume"]=$((${needed["$volume"]:-0} + size + size / 10))
     available=$(df --output=avail -B1 -- "${DISK_PATHS[$index]%/*}" 2>/dev/null | tail -n 1 | tr -d ' ')
-    if [[ $available =~ $RE_BYTES ]] && ((available < size + size / 10)); then
-      fail "Not enough space next to disk ${DISK_TARGETS[$index]}: $((available / 1073741824)) GiB free, about $((size / 1073741824)) GiB needed"
+    if [[ $available =~ $RE_BYTES ]] && ((available < needed["$volume"])); then
+      fail "Not enough space next to disk ${DISK_TARGETS[$index]}: $((available / 1073741824)) GiB free, about $((needed["$volume"] / 1073741824)) GiB needed"
       return 1
     fi
   done
@@ -1531,6 +1559,8 @@ restore_run() {
       RESTORE_WARNING="The UEFI variables could not be restored, the VM keeps its current ones."
     fi
   fi
+  [[ -f $dir/tpm-state.tar.gz ]] &&
+    RESTORE_WARNING+="${RESTORE_WARNING:+ }The TPM state is not restored, the VM keeps its current one."
   RESTORE_MOVED=()
   RESTORE_OLD=()
   RESTORE_ACTIVE=0
@@ -1715,11 +1745,13 @@ tui_page() {
 # whiptail shows an input window without its text when the text is wider than the
 # terminal, so the text is wrapped and the window sized here.
 tui_input() {
-  local kind=$1 text lines
-  text=$(printf '%b' "$2" | fold -s -w 60)
+  local kind=$1 text lines width
+  screen_size
+  width=$((SCREEN_COLS - 4 < 68 ? SCREEN_COLS - 4 : 68))
+  text=$(printf '%b' "$2" | fold -s -w "$((width - 8))")
   lines=$(wc -l <<<"$text")
   shift 2
-  wt "$kind" "$text" "$((lines + 7))" 68 "$@"
+  wt "$kind" "$text" "$((lines + 7))" "$width" "$@"
 }
 
 interval_name() {
@@ -1783,12 +1815,16 @@ tui_status() {
   ((${#VM_IDS[@]} > 0)) || text+="  None found"$'\n'
   text+=$'\n'"$(storage_text)"$'\n'
 
+  # Without a run in progress, "running" is left over from an interrupted one.
+  local idle=0
+  acquire_lock && { idle=1; release_lock; }
   for index in "${JOB_INDEXES[@]+"${JOB_INDEXES[@]}"}"; do
     job=${JOB["$index.id"]}
     while IFS= read -r vm; do
       [[ $vm =~ $RE_VM_ID ]] || continue
       state_load "$job" "$vm" || continue
       [[ $S_RESULT == error ]] && result_lines+="  $(safe_text "${JOB["$index.name"]:-$job}"), $(vm_label "$vm"): $(safe_text "$S_ERROR")"$'\n'
+      [[ $S_RESULT == running ]] && ((idle == 1)) && result_lines+="  $(safe_text "${JOB["$index.name"]:-$job}"), $(vm_label "$vm"): The last run was interrupted"$'\n'
     done < <(job_vm_list "$index")
   done
   [[ -n $result_lines ]] && text+=$'\n'"Problems"$'\n'"$result_lines"
@@ -1801,6 +1837,19 @@ tui_status() {
     done < <(tail -n 8 -- "$LOG_FILE")
   fi
   tui_page "$text"
+}
+
+# Asks a yes/no question and prints 1 or 0. Esc fails, so it cancels instead of
+# counting as "no". The first argument is the current value.
+tui_yes_no() {
+  local options=()
+  [[ $1 == 1 ]] || options=(--defaultno)
+  wt "${options[@]}" --yesno "$2" 0 0 >/dev/null
+  case $? in
+    0) printf '1' ;;
+    1) printf '0' ;;
+    *) return 1 ;;
+  esac
 }
 
 # Edits a copy of a job and only commits it once it is complete and valid.
@@ -1850,22 +1899,14 @@ tui_edit_job() {
   JOB["$d.keep_days"]=$value
 
   if [[ ${JOB["$d.type"]} == backup ]]; then
-    local compress_default=(--defaultno)
-    [[ ${JOB["$d.compress"]} == 1 ]] && compress_default=()
-    if wt "${compress_default[@]}" --yesno "Compress the backups? This saves space, but copying takes longer." 0 0 >/dev/null; then
-      JOB["$d.compress"]=1
-    else
-      JOB["$d.compress"]=0
-    fi
+    value=$(tui_yes_no "${JOB["$d.compress"]}" "Compress the backups? This saves space, but copying takes longer.") || return 1
+    JOB["$d.compress"]=$value
   else
     JOB["$d.compress"]=0
   fi
 
-  if wt --yesno "Run this job on its schedule?" 0 0 >/dev/null; then
-    JOB["$d.enabled"]=1
-  else
-    JOB["$d.enabled"]=0
-  fi
+  value=$(tui_yes_no "${JOB["$d.enabled"]}" "Run this job on its schedule?") || return 1
+  JOB["$d.enabled"]=$value
 
   if ! validate_job "$d"; then
     tui_message "Not saved: $LAST_ERROR"
@@ -2402,14 +2443,16 @@ release_lock() {
   return 0
 }
 
+# Under the lock, so no line that a running backup writes gets lost.
 trim_log() {
-  if [[ -f $LOG_FILE ]] && (($(stat -c %s -- "$LOG_FILE") > 262144)); then
+  if [[ -f $LOG_FILE ]] && (($(stat -c %s -- "$LOG_FILE") > 262144)) && acquire_lock; then
     local trimmed
     trimmed=$(mktemp "$LOG_FILE.XXXXXX") &&
       tail -n 1000 -- "$LOG_FILE" >"$trimmed" &&
       chmod 0640 -- "$trimmed" &&
       own_like_base "$trimmed" &&
       mv -f -- "$trimmed" "$LOG_FILE"
+    release_lock
   fi
   if [[ ! -e $LOG_FILE ]]; then
     : >"$LOG_FILE" 2>/dev/null && chmod 0640 -- "$LOG_FILE" && own_like_base "$LOG_FILE"
@@ -2419,9 +2462,13 @@ trim_log() {
 
 on_exit() {
   local code=$?
-  trap - EXIT TERM INT HUP
+  trap - EXIT
+  # A second Ctrl+C must not stop the cleanup halfway.
+  trap '' TERM INT HUP
   [[ -n $CHILD_PID ]] && kill "$CHILD_PID" 2>/dev/null
   thaw_vm
+  # The copy must be gone before its files are removed or replaced.
+  [[ -n $CHILD_PID ]] && wait "$CHILD_PID" 2>/dev/null
   ((RESTORE_ACTIVE == 1)) && restore_rollback
   discard_clones
   discard_staging
